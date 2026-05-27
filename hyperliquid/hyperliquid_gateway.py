@@ -440,17 +440,11 @@ class HyperliquidRestApi(RestClient):
     # ----------------------------------------------------------------------------------------------------
     def _new_order_id(self) -> int:
         """
-        生成本地委托号
+        返回加线程锁的order_count
         """
-        acquired = self.order_count_lock.acquire(timeout=3)
-        if not acquired:
-            self.write_log(f"交易接口：{self.gateway_name}，生成委托单id获取锁超时")
-        try:
+        with self.order_count_lock:
             self.order_count += 1
             return self.order_count
-        finally:
-            if acquired:
-                self.order_count_lock.release()
     # ----------------------------------------------------------------------------------------------------
     def send_order(self, req: OrderRequest) -> str:
         """
@@ -1320,7 +1314,7 @@ class HyperliquidWebsocketApi(WebsocketClient):
                 return
             symbol = raw["coin"]
             if self.is_spot_symbol(symbol):
-                symbol = self.spot_name_symbol_map[symbol]
+                symbol = self.gateway.rest_api.spot_name_symbol_map[symbol]
                 exchange = Exchange.HYPESPOT
             else:
                 exchange = Exchange.HYPE
