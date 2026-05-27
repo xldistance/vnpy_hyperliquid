@@ -198,7 +198,7 @@ class HyperliquidGateway(BaseGateway):
         if "vault_address" in log_account:
             vault_address = log_account["vault_address"]
         else:
-            vault_address = ""
+            vault_address = None
         self.exchange_info = HyperliquidExchange(account, REST_HOST, perp_dexs=self.perp_dexs, account_address=account_address,vault_address = vault_address, timeout=60)
         self.rest_api.connect(account_address,vault_address,private_address,proxy_host,proxy_port)
         self.ws_api.connect(account_address,vault_address,private_address,proxy_host,proxy_port)
