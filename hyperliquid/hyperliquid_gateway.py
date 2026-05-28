@@ -1074,7 +1074,6 @@ class HyperliquidWebsocketApi(WebsocketClient):
         """
         收到逐笔成交数据
         """
-        data = packet["data"]
         for data in packet["data"]:
             symbol = data["coin"]
             if self.is_spot_symbol(symbol):
