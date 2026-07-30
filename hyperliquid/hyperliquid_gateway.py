@@ -11,15 +11,18 @@ from inspect import signature
 from pathlib import Path
 from threading import Lock
 from time import sleep, time
-from typing import Any, Dict, List
+from typing import Any, ClassVar
 from urllib.parse import urlencode
-from hyperliquid.info import Info,Cloid
-from hyperliquid.utils import constants
-from hyperliquid.exchange import Exchange as HyperliquidExchange
-import eth_account
-from eth_account.signers.local import LocalAccount
 
+import eth_account
+import requests
+from eth_account.signers.local import LocalAccount
+from hyperliquid.api import API as HyperliquidApi
+from hyperliquid.exchange import Exchange as HyperliquidExchange
+from hyperliquid.info import Cloid, Info
+from hyperliquid.utils import constants
 from peewee import chunked
+
 from vnpy.api.rest import Request, RestClient
 from vnpy.api.websocket import WebsocketClient
 from vnpy.event import Event
@@ -47,19 +50,49 @@ from vnpy.trader.setting import hyperliquid_account_main  # 导入账户字典
 from vnpy.trader.utility import (
     TZ_INFO,
     GetFilePath,
+    error_monitor,
     extract_vt_symbol,
-    get_symbol_mark,
     get_local_datetime,
+    get_symbol_mark,
     get_uuid,
     is_target_contract,
     load_json,
     remain_alpha,
     remain_digit,
     save_connection_status,
-    save_redis_data,
     save_json,
-    error_monitor
+    save_redis_data,
 )
+
+
+class TlsVerifiedSession(requests.Session):
+    """强制 Hyperliquid SDK 的 HTTPS 请求验证服务器证书。"""
+
+    def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        kwargs["verify"] = True
+        return super().request(method, url, **kwargs)
+
+
+_original_hyperliquid_api_init = HyperliquidApi.__init__
+
+
+def _init_hyperliquid_api_with_tls_verification(
+    self: HyperliquidApi,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    """初始化 SDK API，并用强制证书校验的会话替换默认会话。"""
+    _original_hyperliquid_api_init(self, *args, **kwargs)
+    original_session = self.session
+    self.session = TlsVerifiedSession()
+    self.session.headers.update(original_session.headers)
+    original_session.close()
+
+
+# 本地修改版 SDK 的 API.post 硬编码了 verify=False，在其初始化阶段统一纠正。
+if HyperliquidApi.__init__ is not _init_hyperliquid_api_with_tls_verification:
+    HyperliquidApi.__init__ = _init_hyperliquid_api_with_tls_verification
+
 
 # REST API地址
 REST_HOST: str = "https://api.hyperliquid.xyz"
@@ -134,16 +167,17 @@ class HyperliquidGateway(BaseGateway):
     仅适用于单向持仓
     """
 
-    default_setting: Dict[str, Any] = {
+    default_setting: ClassVar[dict[str, Any]] = {
         "key": "",
         "secret": "",
         "host": "",
         "port": 0,
     }
 
-    exchanges: List[Exchange] = [Exchange.HYPE,Exchange.HYPESPOT]
+    exchanges: ClassVar[list[Exchange]] = [Exchange.HYPE,Exchange.HYPESPOT]
     # perp_dexs：""为原始交易所，其他为第三方交易所
-    perp_dexs = ["","xyz","km","hyna","cash","flx","vntl"]
+    #perp_dexs = ["","xyz","km","hyna","cash","flx","vntl"]
+    perp_dexs: ClassVar[list[str]] = ["","xyz"]
     get_file_path = GetFilePath()
     # ----------------------------------------------------------------------------------------------------
     def __init__(self, event_engine: EventEngine, gateway_name: str = "HYPERLIQUID") -> None:
@@ -152,9 +186,9 @@ class HyperliquidGateway(BaseGateway):
         """
         super().__init__(event_engine, gateway_name)
 
-        self.ws_api: "HyperliquidWebsocketApi" = HyperliquidWebsocketApi(self)
-        self.rest_api: "HyperliquidRestApi" = HyperliquidRestApi(self)
-        self.orders: Dict[str, OrderData] = {}
+        self.ws_api: HyperliquidWebsocketApi = HyperliquidWebsocketApi(self)
+        self.rest_api: HyperliquidRestApi = HyperliquidRestApi(self)
+        self.orders: dict[str, OrderData] = {}
         # 所有合约列表
         self.recording_list = self.get_file_path.recording_list
         self.recording_list = [vt_symbol for vt_symbol in self.recording_list if is_target_contract(vt_symbol, self.gateway_name)]
@@ -170,17 +204,15 @@ class HyperliquidGateway(BaseGateway):
         # 系统委托单id和自定义委托单id映射字典
         self.system_local_orderid_map = {}
         # 轮询方法
-        #self.query_funcs = [self.query_order,self.query_account,self.rest_api.query_spot_account]
-        self.query_funcs = [self.rest_api.query_spot_account]
+        self.query_funcs = [self.query_order,self.query_account,self.rest_api.query_spot_account]
+        #self.query_funcs = [self.rest_api.query_spot_account]
         # 是否使用代理api，默认使用代理api交易，避免泄露私钥，安全性更高
         self.use_api_agent:bool = True
         # 是否创建代理api
         self.generate_agent_api = False
     # ----------------------------------------------------------------------------------------------------
-    def connect(self, log_account: dict = {}) -> None:
-        """
-        连接交易接口
-        """
+    def connect(self, log_account: dict | None = None) -> None:
+        """连接交易接口。"""
         if not log_account:
             log_account = hyperliquid_account_main
         account_address: str = log_account["account_address"]
@@ -272,7 +304,7 @@ class HyperliquidGateway(BaseGateway):
         查询合约历史数据
         """
         if len(self.history_contracts) > 0:
-            symbol, exchange, gateway_name = extract_vt_symbol(self.history_contracts.pop(0))
+            symbol, exchange, _gateway_name = extract_vt_symbol(self.history_contracts.pop(0))
             req = HistoryRequest(
                 symbol=symbol,
                 exchange=exchange,
@@ -303,15 +335,16 @@ class HyperliquidGateway(BaseGateway):
         func = self.query_funcs.pop(0)
         func()
         self.query_funcs.append(func)
-        # 代理api过期15天前发送提醒到钉钉
+        # 代理api过期7天前发送提醒到钉钉
         remain_datetime = self.expire_datetime - datetime.now()
-        if remain_datetime <= timedelta(days = 15):
+        if remain_datetime <= timedelta(days = 7):
             msg = f"交易接口：{self.gateway_name}，代理api有效时间剩余：{remain_datetime.days}天，请创建新的代理api"
             self.write_log(msg)
             error_monitor.send_text(msg)
     # ----------------------------------------------------------------------------------------------------
     def init_query(self):
-        """ """
+        """
+        """
         self.event_engine.register(EVENT_TIMER, self.process_timer_event)
         self.event_engine.register(EVENT_TIMER, self.query_history)
     # ----------------------------------------------------------------------------------------------------
@@ -345,10 +378,11 @@ class HyperliquidRestApi(RestClient):
         self.order_count_lock: Lock = Lock()
         self.count_datetime: int = 0
         self.account_date = None  # 账户日期
-        self.accounts_info: Dict[str, dict] = {}
+        self.accounts_info: dict[str, dict] = {}
         self.spot_inited = False # 现货信息查询状态
         self.spot_symbol_name_map = {}
         self.spot_name_symbol_map = {}
+        self.wait_count:int = 0 #等待委托下单计时器
     # ----------------------------------------------------------------------------------------------------
     def sign(self, request: Request) -> Request:
         """
@@ -436,7 +470,6 @@ class HyperliquidRestApi(RestClient):
         """
         收到设置杠杆数据回调
         """
-        pass
     # ----------------------------------------------------------------------------------------------------
     def _new_order_id(self) -> int:
         """
@@ -452,6 +485,12 @@ class HyperliquidRestApi(RestClient):
         """
         # 等待合约价格精度推送完成
         while not PRICE_DECIMAL_MAP:
+            self.wait_count += 1
+            if self.wait_count >= 3:
+                gateway_name = req.gateway_name
+                self.gateway.write_log(f"交易接口：{gateway_name}未获取到价格精度字典，重启交易子进程")
+                save_connection_status(gateway_name,False)
+                self.wait_count = 0
             sleep(1)
         self.count_datetime = int(datetime.now().strftime("%Y%m%d%H%M%S"))
 
@@ -462,7 +501,7 @@ class HyperliquidRestApi(RestClient):
         # 推送提交中事件
         order: OrderData = req.create_order_data(orderid, self.gateway_name)
         self.gateway.on_order(order)
-        is_buy = True if order.direction == Direction.LONG else False
+        is_buy = order.direction == Direction.LONG
         # 现货不支持reduce_only
         reduce_only = (req.offset == Offset.CLOSE and req.exchange == Exchange.HYPE)
         if req.price > 100000:
@@ -615,7 +654,8 @@ class HyperliquidRestApi(RestClient):
         """
         if not data or "assetPositions" not in data:
             return
-        self.on_query_position(data["assetPositions"],dex)
+        postion_data = data["assetPositions"]
+        self.on_query_position(postion_data,dex)
         # 主账户USDC资金，USDH资金使用现货资金账户接口获取，这里只获取金库带单资金
         if dex or not self.vault_address:
             return
@@ -623,7 +663,8 @@ class HyperliquidRestApi(RestClient):
         account: AccountData = AccountData(
             accountid="USDC" + "_" + self.gateway_name,
             balance=float(account_data["accountValue"]),
-            frozen=float(account_data["totalMarginUsed"]),
+            margin=float(account_data["totalMarginUsed"]),
+            position_profit=sum(float(raw["position"]["unrealizedPnl"]) for raw in postion_data),
             datetime=get_local_datetime(data["time"]),
             file_name=self.gateway.account_file_name,
             gateway_name=self.gateway_name,
@@ -705,7 +746,7 @@ class HyperliquidRestApi(RestClient):
             return
         for raw in data:
             if not isinstance(raw,dict):
-                return
+                continue
             symbol = raw["coin"]
             if self.is_spot_symbol(symbol):
                 symbol = self.spot_name_symbol_map[symbol]
@@ -736,7 +777,7 @@ class HyperliquidRestApi(RestClient):
                 datetime=get_local_datetime(raw["timestamp"]),
                 gateway_name=self.gateway_name,
             )
-            if "reduceOnly" in raw and raw["reduceOnly"]:
+            if raw.get("reduceOnly"):
                 order.offset = Offset.CLOSE
             self.gateway.on_order(order)
     # ----------------------------------------------------------------------------------------------------
@@ -849,10 +890,11 @@ class HyperliquidRestApi(RestClient):
         status = data["response"]["data"]["statuses"][0]
         if 'error' in status:
             msg = status["error"]
-            order = self.gateway.orders[req.orderid]
-            order.status = Status.CANCELLED
-            self.gateway.on_order(order)
-            self.gateway.write_log(f"合约：{req.symbol}撤单失败，错误信息：{msg}")
+            order = self.gateway.orders.get(req.orderid)
+            if order:
+                order.status = Status.CANCELLED
+                self.gateway.on_order(order)
+            self.gateway.write_log(f"合约：{req.vt_symbol}撤单失败，错误信息：{msg}")
     # ----------------------------------------------------------------------------------------------------
     def query_history(self, req: HistoryRequest):
         """
@@ -918,16 +960,16 @@ class HyperliquidWebsocketApi(WebsocketClient):
 
         self.gateway: HyperliquidGateway = gateway
         self.gateway_name: str = gateway.gateway_name
-        self.ticks: Dict[str, TickData] = {}
-        self.subscribed: Dict[str, SubscribeRequest] = {}
+        self.ticks: dict[str, TickData] = {}
+        self.subscribed: dict[str, SubscribeRequest] = {}
         # 成交委托号
         self.trade_id: int = 0
         self.ws_connected: bool = False
         self.ping_count = 0
         self.trade_ids = [] # trade_id过滤
-        self.max_volume_map:Dict[str,float] = {}  # symbol最大合约委托量映射
+        self.max_volume_map:dict[str,float] = {}  # symbol最大合约委托量映射
         self.account_date = None  # 账户日期
-        self.accounts_info: Dict[str, dict] = {}
+        self.accounts_info: dict[str, dict] = {}
     # ----------------------------------------------------------------------------------------------------
     def connect(self, account_address: str, vault_address:str, private_address: str, proxy_host: str, proxy_port: int) -> None:
         """
@@ -1018,7 +1060,6 @@ class HyperliquidWebsocketApi(WebsocketClient):
         """
         推送数据回报
         """
-        pass
     # ----------------------------------------------------------------------------------------------------
     def on_asset_ctx(self,packet:dict) -> None:
         """
@@ -1192,7 +1233,7 @@ class HyperliquidWebsocketApi(WebsocketClient):
             # 添加部分成交委托状态，hyperliquid部分成交status为filled
             if (order.status not in [Status.CANCELLED,Status.REJECTED] and 0 < order.traded < order.volume):
                 order.status = Status.PARTTRADED
-            if "reduceOnly" in raw and raw["reduceOnly"]:
+            if raw.get("reduceOnly"):
                 order.offset = Offset.CLOSE
             self.gateway.on_order(order)
     # -------------------------------------------------------------------------------------------------------
@@ -1271,7 +1312,8 @@ class HyperliquidWebsocketApi(WebsocketClient):
         account: AccountData = AccountData(
             accountid="USDC" + "_" + self.gateway_name,
             balance=float(account_data["accountValue"]),
-            frozen=float(account_data["totalMarginUsed"]),
+            margin=float(account_data["totalMarginUsed"]),
+            position_profit=sum(float(raw["position"]["unrealizedPnl"]) for raw in pos_data),
             datetime=get_local_datetime(data["time"]),
             file_name=self.gateway.account_file_name,
             gateway_name=self.gateway_name,
@@ -1310,7 +1352,7 @@ class HyperliquidWebsocketApi(WebsocketClient):
             return
         for raw in data:
             if not isinstance(raw,dict):
-                return
+                continue
             symbol = raw["coin"]
             if self.is_spot_symbol(symbol):
                 symbol = self.gateway.rest_api.spot_name_symbol_map[symbol]
@@ -1341,7 +1383,7 @@ class HyperliquidWebsocketApi(WebsocketClient):
                 datetime=get_local_datetime(raw["timestamp"]),
                 gateway_name=self.gateway_name,
             )
-            if "reduceOnly" in raw and raw["reduceOnly"]:
+            if raw.get("reduceOnly"):
                 order.offset = Offset.CLOSE
             self.gateway.on_order(order)
             
