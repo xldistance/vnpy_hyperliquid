@@ -591,6 +591,8 @@ class HyperliquidRestApi(RestClient):
             symbol = raw["coin"]
             volume = float(raw["total"])
             frozen = float(raw["hold"])
+            entry_notional: float = float(raw.get("entryNtl", 0))
+            avg_price: float = entry_notional / volume if volume > 0 else 0.0
             exchange = Exchange.HYPESPOT
             account: AccountData = AccountData(
                 accountid=f"{symbol}_SPOT_{self.gateway_name}",
@@ -600,7 +602,7 @@ class HyperliquidRestApi(RestClient):
                 gateway_name=self.gateway_name,
             )
             account.available = account.balance - frozen
-            account.frozen = account.balance - account.available
+            account.frozen = frozen
             if account.balance:
                 self.gateway.on_account(account)
                 # 保存账户资金信息
@@ -615,6 +617,7 @@ class HyperliquidRestApi(RestClient):
                 volume=volume,
                 direction=Direction.LONG,
                 frozen=frozen,
+                price=avg_price,
             )
             short_position = PositionData(
                 symbol=symbol,
@@ -669,7 +672,7 @@ class HyperliquidRestApi(RestClient):
             file_name=self.gateway.account_file_name,
             gateway_name=self.gateway_name,
         )
-        account.available = account.balance - account.frozen
+        account.available = account.balance - account.margin
         if account.balance:
             self.gateway.on_account(account)
             # 保存账户资金信息
@@ -1318,7 +1321,7 @@ class HyperliquidWebsocketApi(WebsocketClient):
             file_name=self.gateway.account_file_name,
             gateway_name=self.gateway_name,
         )
-        account.available = account.balance - account.frozen
+        account.available = account.balance - account.margin
         if account.balance:
             self.gateway.on_account(account)
             # 保存账户资金信息
