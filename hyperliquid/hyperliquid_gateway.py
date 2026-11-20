@@ -1116,19 +1116,19 @@ class HyperliquidWebsocketApi(WebsocketClient):
     # ----------------------------------------------------------------------------------------------------
     def on_public_trade(self,packet:dict):
         """
-        收到逐笔成交数据
+        收到逐笔成交数据，只推送最后一笔成交数据，避免多条逐笔数据阻塞tick行情
         """
-        for data in packet["data"]:
-            symbol = data["coin"]
-            if self.is_spot_symbol(symbol):
-                symbol = self.gateway.rest_api.spot_name_symbol_map[symbol]
-                exchange = Exchange.HYPESPOT
-            else:
-                exchange = Exchange.HYPE
-            tick = self.ticks[f"{symbol}_{exchange.value}"]
-            tick.datetime = get_local_datetime(data["time"])
-            tick.last_price = float(data["px"])
-            self.gateway.on_tick(tick)
+        data = packet["data"][-1]
+        symbol = data["coin"]
+        if self.is_spot_symbol(symbol):
+            symbol = self.gateway.rest_api.spot_name_symbol_map[symbol]
+            exchange = Exchange.HYPESPOT
+        else:
+            exchange = Exchange.HYPE
+        tick = self.ticks[f"{symbol}_{exchange.value}"]
+        tick.datetime = get_local_datetime(data["time"])
+        tick.last_price = float(data["px"])
+        self.gateway.on_tick(tick)
     # ----------------------------------------------------------------------------------------------------
     def on_depth(self, packet: dict):
         """
