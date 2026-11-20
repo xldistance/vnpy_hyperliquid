@@ -4,11 +4,15 @@ import hashlib
 import hmac
 import json
 from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from inspect import signature
+from math import isfinite
 from pathlib import Path
+from threading import Event as ThreadEvent
 from threading import Lock
 from time import sleep, time
 from typing import Any, ClassVar
@@ -163,7 +167,11 @@ PRICE_DECIMAL_MAP = {}
 class HyperliquidGateway(BaseGateway):
     """
     需要先安装本地修改的hyperliquid-python-sdk
+
     vn.py用于对接HYPERLIQUID的交易接口
+
+    主账户account_id：USDC_SPOT，金库带单账户account_id：USDC
+    
     仅适用于单向持仓
     """
 
@@ -491,7 +499,7 @@ class HyperliquidRestApi(RestClient):
                 self.gateway.write_log(f"交易接口：{gateway_name}未获取到价格精度字典，重启交易子进程")
                 save_connection_status(gateway_name,False)
                 self.wait_count = 0
-            sleep(1)
+            sleep(0.1)
         self.count_datetime = int(datetime.now().strftime("%Y%m%d%H%M%S"))
 
         # 生成本地委托号
@@ -521,7 +529,7 @@ class HyperliquidRestApi(RestClient):
         委托撤单
         """
         while not self.spot_symbol_name_map:
-            sleep(1)
+            sleep(0.1)
         if req.exchange == Exchange.HYPESPOT:
             symbol = self.spot_symbol_name_map[req.symbol]
         else:
@@ -644,11 +652,12 @@ class HyperliquidRestApi(RestClient):
         if not write_header and not additional_writing:
             return
         write_mode = "w" if write_header else "a"
-        for account_data in accounts_info:
-            with open(account_path, write_mode, newline="") as f1:
-                w1 = csv.DictWriter(f1, list(account_data))
-                if write_header:
-                    w1.writeheader()
+        # 将文件打开操作移出循环，避免write_header为True时多次以"w"模式打开导致后写覆盖前写
+        with open(account_path, write_mode, newline="") as f1:
+            w1 = csv.DictWriter(f1, list(accounts_info[-1]))
+            if write_header:
+                w1.writeheader()
+            for account_data in accounts_info:
                 w1.writerow(account_data)
     # ----------------------------------------------------------------------------------------------------
     def on_query_account(self, data: dict,dex:str) -> None:
@@ -690,11 +699,12 @@ class HyperliquidRestApi(RestClient):
         if not write_header and not additional_writing:
             return
         write_mode = "w" if write_header else "a"
-        for account_data in accounts_info:
-            with open(account_path, write_mode, newline="") as f1:
-                w1 = csv.DictWriter(f1, list(account_data))
-                if write_header:
-                    w1.writeheader()
+        # 将文件打开操作移出循环，避免write_header为True时多次以"w"模式打开导致后写覆盖前写
+        with open(account_path, write_mode, newline="") as f1:
+            w1 = csv.DictWriter(f1, list(accounts_info[-1]))
+            if write_header:
+                w1.writeheader()
+            for account_data in accounts_info:
                 w1.writerow(account_data)
     # ----------------------------------------------------------------------------------------------------
     def on_query_position(self, data: dict | list,dex:str) -> None:
@@ -923,10 +933,10 @@ class HyperliquidRestApi(RestClient):
                     exchange=req.exchange,
                     datetime=get_local_datetime(raw_data["t"]),
                     interval=req.interval,
-                    open_price=raw_data["o"],
-                    high_price=raw_data["h"],
-                    low_price=raw_data["l"],
-                    close_price=raw_data["c"],
+                    open_price=float(raw_data["o"]),
+                    high_price=float(raw_data["h"]),
+                    low_price=float(raw_data["l"]),
+                    close_price=float(raw_data["c"]),
                     volume=volume,
                     gateway_name=self.gateway_name,
                 )
@@ -970,9 +980,35 @@ class HyperliquidWebsocketApi(WebsocketClient):
         self.ws_connected: bool = False
         self.ping_count = 0
         self.trade_ids = [] # trade_id过滤
-        self.max_volume_map:dict[str,float] = {}  # symbol最大合约委托量映射
         self.account_date = None  # 账户日期
         self.accounts_info: dict[str, dict] = {}
+        self.tick_datetime:dict[str,datetime] = {}
+        self._subscribe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"{self.gateway_name}_subscribe")
+        self._subscribe_stopped = ThreadEvent()
+        self._subscribe_lock = Lock()
+    # ----------------------------------------------------------------------------------------------------
+    def stop(self) -> None:
+        """停止订阅任务及Websocket连接，不等待后台网络调用。"""
+        with self._subscribe_lock:
+            self._subscribe_stopped.set()
+            self._subscribe_executor.shutdown(wait=False, cancel_futures=True)
+        super().stop()
+    # ----------------------------------------------------------------------------------------------------
+    def _submit_subscribe(self, callback: Callable, *args: Any) -> None:
+        """将订阅提交到单线程后台执行，保持SDK调用顺序。"""
+        with self._subscribe_lock:
+            if self._subscribe_stopped.is_set():
+                return
+            self._subscribe_executor.submit(self._run_subscribe, callback, *args)
+    # ----------------------------------------------------------------------------------------------------
+    def _run_subscribe(self, callback: Callable, *args: Any) -> None:
+        """执行后台订阅，并将异常写入网关日志。"""
+        if self._subscribe_stopped.is_set():
+            return
+        try:
+            callback(*args)
+        except Exception as exc:
+            self.gateway.write_log(f"交易接口：{self.gateway_name}，Websocket订阅失败：{exc}")
     # ----------------------------------------------------------------------------------------------------
     def connect(self, account_address: str, vault_address:str, private_address: str, proxy_host: str, proxy_port: int) -> None:
         """
@@ -1019,54 +1055,74 @@ class HyperliquidWebsocketApi(WebsocketClient):
         self.gateway.write_log(f"交易接口：{self.gateway_name}，Websocket API连接断开")
     # ----------------------------------------------------------------------------------------------------
     def subscribe(self, req: SubscribeRequest) -> None:
-        """
-        订阅行情
-        """
-        # 等待ws连接成功和现货信息查询完成后再订阅行情
-        while (not self.ws_connected or not self.gateway.rest_api.spot_inited):
-            sleep(1)
+        """缓存行情对象，异步订阅行情频道。"""
+        if self._subscribe_stopped.is_set():
+            return
         symbol_exchange = f"{req.symbol}_{req.exchange.value}"
-        self.ticks[symbol_exchange] = TickData(
-            symbol=req.symbol,
-            name=req.symbol,
-            exchange=req.exchange,
-            gateway_name=self.gateway_name,
-            datetime=datetime.now(TZ_INFO),
-        )
+        # SDK 的订阅注册是幂等的；重订阅时保留最新价、盘口和资金费率缓存。
+        if symbol_exchange not in self.ticks:
+            self.ticks[symbol_exchange] = TickData(
+                symbol=req.symbol,
+                name=req.symbol,
+                exchange=req.exchange,
+                gateway_name=self.gateway_name,
+                datetime=datetime.now(TZ_INFO),
+            )
         self.subscribed[symbol_exchange] = req
+        # 只有mmap发布进程才订阅行情数据
+        if self.gateway.publish_status:
+            self._submit_subscribe(self._subscribe, copy(req))
+    # ----------------------------------------------------------------------------------------------------
+    def _subscribe(self, req: SubscribeRequest) -> None:
+        """在后台等待连接就绪，再按顺序注册行情频道。"""
+        while not self.ws_connected or not self.gateway.rest_api.spot_inited:
+            if self._subscribe_stopped.wait(0.1):
+                return
+        if self._subscribe_stopped.is_set():
+            return
         if req.exchange == Exchange.HYPESPOT:
             subscribe_symbol = self.gateway.rest_api.spot_symbol_name_map[req.symbol]
         else:
             subscribe_symbol = req.symbol
-        # 只有mmap发布进程才订阅行情数据
-        if self.gateway.publish_status:
-            # 订阅深度
-            self.ws_info.subscribe({'type': 'l2Book', 'coin': subscribe_symbol}, self.on_depth)
-            self.ws_info.subscribe({ "type": "trades", "coin": subscribe_symbol}, self.on_public_trade)
-            self.ws_info.subscribe({ "type": "activeAssetCtx", "coin": subscribe_symbol}, self.on_asset_ctx)
-            self.ws_info.subscribe({ "type": "activeAssetData", "user": self.trade_address, "coin": subscribe_symbol}, self.on_asset_data)
-            if self.gateway.book_trade_status:
-                # 逐笔委托簿
-                self.ws_info.subscribe({"type": "bbo", "coin": subscribe_symbol}, self.on_bbo)
+        subscriptions = [
+            ({"type": "l2Book", "coin": subscribe_symbol}, self.on_depth),
+            ({"type": "trades", "coin": subscribe_symbol}, self.on_public_trade),
+            ({"type": "activeAssetCtx", "coin": subscribe_symbol}, self.on_asset_ctx),
+            ({"type": "activeAssetData", "user": self.trade_address, "coin": subscribe_symbol}, self.on_asset_data),
+        ]
+        if self.gateway.book_trade_status:
+            subscriptions.append(({"type": "bbo", "coin": subscribe_symbol}, self.on_bbo))
+        for subscription, callback in subscriptions:
+            if self._subscribe_stopped.is_set():
+                return
+            self.ws_info.subscribe(subscription, callback)
     # ----------------------------------------------------------------------------------------------------
     def subscribe_private(self) -> None:
-        """
-        订阅私有频道
-        """
-        self.ws_info.subscribe({"type": "userFills", "user": self.trade_address}, self.on_trade)
-        self.ws_info.subscribe({"type": "orderUpdates", "user": self.trade_address}, self.on_order)
+        """异步订阅私有频道。"""
+        self._submit_subscribe(self._subscribe_private)
+    # ----------------------------------------------------------------------------------------------------
+    def _subscribe_private(self) -> None:
+        """在后台按顺序注册私有频道。"""
+        subscriptions = [
+            ({"type": "userFills", "user": self.trade_address}, self.on_trade),
+            ({"type": "orderUpdates", "user": self.trade_address}, self.on_order),
+        ]
         for dex in self.gateway.perp_dexs:
-            self.ws_info.subscribe({"type": "clearinghouseState", "user": self.trade_address,"dex":dex}, self.on_asset_position)
-            self.ws_info.subscribe({"type": "openOrders", "user": self.trade_address,"dex":dex}, self.on_open_orders)
+            subscriptions.append(({"type": "clearinghouseState", "user": self.trade_address, "dex": dex}, self.on_asset_position))
+            subscriptions.append(({"type": "openOrders", "user": self.trade_address, "dex": dex}, self.on_open_orders))
+        for subscription, callback in subscriptions:
+            if self._subscribe_stopped.is_set():
+                return
+            self.ws_info.subscribe(subscription, callback)
     # ----------------------------------------------------------------------------------------------------
     def on_packet(self, packet: Any) -> None:
         """
         推送数据回报
         """
     # ----------------------------------------------------------------------------------------------------
-    def on_asset_ctx(self,packet:dict) -> None:
+    def on_asset_ctx(self, packet: dict) -> None:
         """
-        收到合约基础参数(成交量，持仓量)回报
+        更新成交量、持仓量及下一次结算的预估资金费率。
         """
         data = packet["data"]
         symbol = data["coin"]
@@ -1079,10 +1135,19 @@ class HyperliquidWebsocketApi(WebsocketClient):
         tick = self.ticks.get(f"{symbol}_{exchange.value}")
         if not tick:
             return
-        tick.volume = float(data["ctx"]["dayBaseVlm"])  # 币计价成交量，dayNtlVlm 美元计价成交量
-        tick.pre_close = float(data["ctx"]["prevDayPx"])    # 前一日收盘价格
-        if "openInterest" in data["ctx"]:
-            tick.open_interest = float(data["ctx"]["openInterest"])
+        ctx = data["ctx"]
+        tick.volume = float(ctx["dayBaseVlm"])  # 币计价成交量，dayNtlVlm 美元计价成交量
+        tick.pre_close = float(ctx["prevDayPx"])  # 前一日收盘价格
+        if "openInterest" in ctx:
+            tick.open_interest = float(ctx["openInterest"])
+
+        if exchange != Exchange.HYPE or ctx.get("funding") is None:
+            return
+        funding_rate = float(ctx["funding"])
+        # 永续资金费率每小时整点结算；仅更新缓存，随下一笔行情发布。
+        if tick.extra is None:
+            tick.extra = {}
+        tick.extra.update(funding_rate=funding_rate, interval_hours=1)
     # ----------------------------------------------------------------------------------------------------
     def on_asset_data(self,packet:dict):
         """
@@ -1090,9 +1155,17 @@ class HyperliquidWebsocketApi(WebsocketClient):
         """
         data = packet["data"]
         symbol = data["coin"]
-        max_volume = float(data["maxTradeSzs"][0])      # 最大开仓委托量
-        self.max_volume_map[symbol] = max_volume
-        save_redis_data("hyperliquid_max_volume",self.max_volume_map)
+        if self.is_spot_symbol(symbol):
+            symbol = self.gateway.rest_api.spot_name_symbol_map[symbol]
+            exchange = Exchange.HYPESPOT
+        else:
+            exchange = Exchange.HYPE
+        tick = self.ticks.get(f"{symbol}_{exchange.value}")
+        if not tick:
+            return
+        if tick.extra is None:
+            tick.extra = {}
+        tick.extra.update(max_volume=float(data["maxTradeSzs"][0]))# 最大开仓委托量
     # ----------------------------------------------------------------------------------------------------
     def on_bbo(self, packet: dict):
         """
@@ -1125,8 +1198,12 @@ class HyperliquidWebsocketApi(WebsocketClient):
             exchange = Exchange.HYPESPOT
         else:
             exchange = Exchange.HYPE
-        tick = self.ticks[f"{symbol}_{exchange.value}"]
+        key = f"{symbol}_{exchange.value}"
+        tick = self.ticks[key]
         tick.datetime = get_local_datetime(data["time"])
+        if key in self.tick_datetime and tick.datetime - self.tick_datetime[key] < timedelta(seconds=0.1):
+            return
+        self.tick_datetime[key] = tick.datetime
         tick.last_price = float(data["px"])
         self.gateway.on_tick(tick)
     # ----------------------------------------------------------------------------------------------------
@@ -1141,7 +1218,12 @@ class HyperliquidWebsocketApi(WebsocketClient):
             exchange = Exchange.HYPESPOT
         else:
             exchange = Exchange.HYPE
-        tick = self.ticks[f"{symbol}_{exchange.value}"]
+        key = f"{symbol}_{exchange.value}"
+        tick = self.ticks[key]
+        tick.datetime = get_local_datetime(data["time"])
+        if key in self.tick_datetime and tick.datetime - self.tick_datetime[key] < timedelta(seconds=0.1):
+            return
+        self.tick_datetime[key] = tick.datetime
         order_book = data["levels"]
         bids,asks = order_book[0],order_book[1]
         # 封装更新order book的逻辑到一个辅助函数
@@ -1154,7 +1236,6 @@ class HyperliquidWebsocketApi(WebsocketClient):
         update_order_book(bids, "bid")
         update_order_book(asks, "ask")
 
-        tick.datetime = get_local_datetime(data["time"])
         if tick.last_price:
             self.gateway.on_tick(tick)
     # ----------------------------------------------------------------------------------------------------
@@ -1198,6 +1279,15 @@ class HyperliquidWebsocketApi(WebsocketClient):
                 tradeid=trade_id,
                 datetime = get_local_datetime(raw["time"]),
             )
+            """
+            trade_data.extra = {
+                "commission": float(raw["fee"]) if raw.get("fee") is not None else None,
+                "commission_asset": raw.get("feeToken"),
+                "realized_pnl": float(raw["closedPnl"]) if raw.get("closedPnl") is not None else None,
+                "is_maker": not raw["crossed"] if "crossed" in raw else None,
+                "exchange_order_id": raw.get("oid"),
+            }
+            """
             self.gateway.on_trade(trade_data)
     # ----------------------------------------------------------------------------------------------------
     def on_order(self, packet: dict):
@@ -1339,11 +1429,12 @@ class HyperliquidWebsocketApi(WebsocketClient):
         if not write_header and not additional_writing:
             return
         write_mode = "w" if write_header else "a"
-        for account_data in accounts_info:
-            with open(account_path, write_mode, newline="") as f1:
-                w1 = csv.DictWriter(f1, list(account_data))
-                if write_header:
-                    w1.writeheader()
+        # 将文件打开操作移出循环，避免write_header为True时多次以"w"模式打开导致后写覆盖前写
+        with open(account_path, write_mode, newline="") as f1:
+            w1 = csv.DictWriter(f1, list(accounts_info[-1]))
+            if write_header:
+                w1.writeheader()
+            for account_data in accounts_info:
                 w1.writerow(account_data)
     # ----------------------------------------------------------------------------------------------------
     def on_open_orders(self,packet:dict):
@@ -1389,4 +1480,3 @@ class HyperliquidWebsocketApi(WebsocketClient):
             if raw.get("reduceOnly"):
                 order.offset = Offset.CLOSE
             self.gateway.on_order(order)
-            
