@@ -1085,7 +1085,7 @@ class HyperliquidWebsocketApi(WebsocketClient):
         else:
             subscribe_symbol = req.symbol
         subscriptions = [
-            ({"type": "l2Book", "coin": subscribe_symbol}, self.on_depth),
+            ({"type": "l2Book", "coin": subscribe_symbol, "fast": True}, self.on_depth),
             ({"type": "trades", "coin": subscribe_symbol}, self.on_public_trade),
             ({"type": "activeAssetCtx", "coin": subscribe_symbol}, self.on_asset_ctx),
             ({"type": "activeAssetData", "user": self.trade_address, "coin": subscribe_symbol}, self.on_asset_data),
